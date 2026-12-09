@@ -1,0 +1,140 @@
+name: Sincronizar upstream y compilar CLI
+
+on:
+  schedule:
+    # 07:00 y 19:00, hora de Ciudad de México (UTC-6).
+    - cron: "0 13,1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    name: Sincronizar y compilar
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Descargar main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configurar upstream
+        run: |
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/tangency-labs/solidcraft.git
+          git fetch --no-tags upstream main
+
+      - name: Detectar cambios de upstream
+        id: changes
+        run: |
+          upstream_sha=$(git rev-parse upstream/main)
+          current_sha=$(git rev-parse HEAD)
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+            echo "Upstream ya está incluido en main."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+            echo "Upstream tiene cambios nuevos."
+          fi
+
+      - name: Fusionar upstream/main
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git merge --no-edit upstream/main
+          git push origin HEAD:main
+
+      - name: Instalar Rust
+        if: steps.changes.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restaurar caché de Rust
+        if: steps.changes.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> bin"
+
+      - name: Detectar paquete del CLI
+        if: steps.changes.outputs.changed == 'true'
+        id: cli
+        run: |
+          package=$(
+            cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '
+              .packages[]
+              | select(
+                  any(.targets[];
+                    (.kind | index("bin")) and
+                    (.name == "solidcraft" or .name == "solidcraft-cli")
+                  )
+                )
+              | .name
+            ' |
+            sort -u |
+            head -n 1
+          )
+
+          if [ -z "$package" ]; then
+            echo "No se encontró el paquete binario de solidcraft-cli." >&2
+            exit 1
+          fi
+
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "Paquete encontrado: $package"
+
+      - name: Compilar CLI
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          CLI_PACKAGE: ${{ steps.cli.outputs.package }}
+        run: cargo build --release --locked -p "$CLI_PACKAGE"
+
+      - name: Preparar artefacto
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          CLI_PACKAGE: ${{ steps.cli.outputs.package }}
+        run: |
+          mkdir -p dist
+
+          cargo metadata --locked --no-deps --format-version 1 |
+          jq -r --arg package "$CLI_PACKAGE" '
+            .packages[]
+            | select(.name == $package)
+            | .targets[]
+            | select(.kind | index("bin"))
+            | .name
+          ' |
+          sort -u |
+          while IFS= read -r binary; do
+            source="target/release/$binary"
+            if [ -f "$source" ]; then
+              cp "$source" "dist/$binary"
+              chmod +x "dist/$binary"
+            fi
+          done
+
+          if [ -z "$(find dist -type f -maxdepth 1 -print -quit)" ]; then
+            echo "No se encontró el binario compilado." >&2
+            exit 1
+          fi
+
+      - name: Subir CLI como artefacto
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: solidcraft-cli-linux-x86_64-${{ steps.changes.outputs.upstream_sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
