@@ -2,6 +2,7 @@ name: Sincronizar upstream y compilar CLI
 
 on:
   schedule:
+    # 07:00 y 19:00, hora de Ciudad de México (UTC-6).
     - cron: "0 13,1 * * *"
   workflow_dispatch:
 
@@ -19,54 +20,46 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Descargar main
+      - name: Descargar main del fork
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
 
-      - name: Configurar upstream
+      - name: Descargar main de upstream
         run: |
-          git remote remove upstream 2>/dev/null || true
           git remote add upstream https://github.com/tangency-labs/solidcraft.git
           git fetch --no-tags upstream main
 
-      - name: Detectar cambios de upstream
+      - name: Comprobar si upstream tiene cambios nuevos
         id: changes
         run: |
-          fork_sha=$(git rev-parse HEAD)
           upstream_sha=$(git rev-parse upstream/main)
-
-          echo "fork_sha=$fork_sha" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
 
-          if [ "$fork_sha" = "$upstream_sha" ]; then
+          if git merge-base --is-ancestor upstream/main HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "main ya está actualizado."
-            exit 0
-          fi
-
-          if git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Upstream tiene cambios nuevos."
+            echo "Tu main ya contiene los cambios de upstream. No se necesita compilar."
           else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Las ramas están divergidas; no se modificará main." >&2
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream tiene cambios que todavía no están en tu main."
           fi
 
-      - name: Fusionar upstream/main
+      - name: Fusionar upstream dentro del fork
         if: steps.changes.outputs.changed == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git merge --ff-only upstream/main
+          # Conserva los commits propios del fork y añade los de upstream.
+          # Si hay conflictos, el paso falla y no se hace el push.
+          git merge --no-edit upstream/main
           git push origin HEAD:main
 
       - name: Instalar Rust
         if: steps.changes.outputs.changed == 'true'
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Restaurar caché de Rust
         if: steps.changes.outputs.changed == 'true'
@@ -74,65 +67,53 @@ jobs:
         with:
           workspaces: ". -> bin"
 
-      - name: Detectar paquete del CLI
+      - name: Encontrar el paquete y el ejecutable CLI
         if: steps.changes.outputs.changed == 'true'
         id: cli
         run: |
-          package=$(
+          target=$(
             cargo metadata --locked --no-deps --format-version 1 |
             jq -r '
-              .packages[]
-              | select(
-                  any(.targets[];
+              [
+                .packages[] as $package
+                | $package.targets[]
+                | select(
                     (.kind | index("bin")) and
                     (.name == "solidcraft" or .name == "solidcraft-cli")
                   )
-                )
-              | .name
-            ' |
-            sort -u |
-            head -n 1
+                | "\($package.name)\t\(.name)"
+              ]
+              | sort
+              | .[0] // empty
+            '
           )
 
-          if [ -z "$package" ]; then
-            echo "No se encontró el paquete binario solidcraft o solidcraft-cli." >&2
+          if [ -z "$target" ]; then
+            echo "No encontré un ejecutable llamado solidcraft o solidcraft-cli." >&2
             exit 1
           fi
 
+          IFS=$'\t' read -r package binary <<< "$target"
           echo "package=$package" >> "$GITHUB_OUTPUT"
-          echo "Paquete encontrado: $package"
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          echo "Paquete: $package"
+          echo "Ejecutable: $binary"
 
       - name: Compilar CLI
         if: steps.changes.outputs.changed == 'true'
         env:
           CLI_PACKAGE: ${{ steps.cli.outputs.package }}
-        run: cargo build --release --locked -p "$CLI_PACKAGE"
+          CLI_BINARY: ${{ steps.cli.outputs.binary }}
+        run: cargo build --release --locked -p "$CLI_PACKAGE" --bin "$CLI_BINARY"
 
       - name: Preparar artefacto
         if: steps.changes.outputs.changed == 'true'
         env:
-          CLI_PACKAGE: ${{ steps.cli.outputs.package }}
+          CLI_BINARY: ${{ steps.cli.outputs.binary }}
         run: |
           mkdir -p dist
-          package_target=""
-
-          while IFS= read -r target_name; do
-            source="target/release/$target_name"
-            if [ -f "$source" ]; then
-              cp "$source" "dist/$target_name"
-              chmod +x "dist/$target_name"
-              package_target="$target_name"
-              break
-            fi
-          done <<EOF
-          solidcraft
-          solidcraft-cli
-          EOF
-
-          if [ -z "$package_target" ]; then
-            echo "No se encontró target/release/solidcraft ni target/release/solidcraft-cli." >&2
-            exit 1
-          fi
+          cp "target/release/$CLI_BINARY" "dist/$CLI_BINARY"
+          chmod +x "dist/$CLI_BINARY"
 
       - name: Subir CLI como artefacto
         if: steps.changes.outputs.changed == 'true'
@@ -145,4 +126,4 @@ jobs:
 
       - name: Informar que no hubo cambios
         if: steps.changes.outputs.changed != 'true'
-        run: echo "Upstream no tiene cambios nuevos; se omitió la compilación."
+        run: echo "Upstream ya está incluido en tu main; se omitió la compilación."
