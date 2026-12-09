@@ -2,7 +2,6 @@ name: Sincronizar upstream y compilar CLI
 
 on:
   schedule:
-    # 07:00 y 19:00, hora de Ciudad de México (UTC-6).
     - cron: "0 13,1 * * *"
   workflow_dispatch:
 
@@ -36,30 +35,33 @@ jobs:
       - name: Detectar cambios de upstream
         id: changes
         run: |
+          fork_sha=$(git rev-parse HEAD)
           upstream_sha=$(git rev-parse upstream/main)
 
-          if git merge-base --is-ancestor upstream/main HEAD; then
+          echo "fork_sha=$fork_sha" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if [ "$fork_sha" = "$upstream_sha" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
-            echo "Upstream ya está incluido en main."
-          else
+            echo "main ya está actualizado."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
             echo "Upstream tiene cambios nuevos."
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Las ramas están divergidas; no se modificará main." >&2
           fi
 
       - name: Fusionar upstream/main
         if: steps.changes.outputs.changed == 'true'
-        id: merge
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git merge --no-edit upstream/main
-
-          sync_sha=$(git rev-parse HEAD)
-          echo "sync_sha=$sync_sha" >> "$GITHUB_OUTPUT"
-
+          git merge --ff-only upstream/main
           git push origin HEAD:main
 
       - name: Instalar Rust
@@ -112,9 +114,35 @@ jobs:
           CLI_PACKAGE: ${{ steps.cli.outputs.package }}
         run: |
           mkdir -p dist
+          package_target=""
 
-          cargo metadata --locked --no-deps --format-version 1 |
-          jq -r --arg package "$CLI_PACKAGE" '
-            .packages[]
-            | select(.*
-
+          while IFS= read -r target_name; do
+            source="target/release/$target_name"
+            if [ -f "$source" ]; then
+              cp "$source" "dist/$target_name"
+              chmod +x "dist/$target_name"
+              package_target="$target_name"
+              break
+            fi
+          done <<EOF
+          solidcraft
+          solidcraft-cli
+          EOF
+
+          if [ -z "$package_target" ]; then
+            echo "No se encontró target/release/solidcraft ni target/release/solidcraft-cli." >&2
+            exit 1
+          fi
+
+      - name: Subir CLI como artefacto
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: solidcraft-cli-linux-x86_64-${{ steps.changes.outputs.upstream_sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Informar que no hubo cambios
+        if: steps.changes.outputs.changed != 'true'
+        run: echo "Upstream no tiene cambios nuevos; se omitió la compilación."
