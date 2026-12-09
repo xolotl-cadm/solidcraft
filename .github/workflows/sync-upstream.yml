@@ -25,6 +25,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
 
       - name: Configurar upstream
         run: |
@@ -36,7 +37,6 @@ jobs:
         id: changes
         run: |
           upstream_sha=$(git rev-parse upstream/main)
-          current_sha=$(git rev-parse HEAD)
 
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -50,16 +50,21 @@ jobs:
 
       - name: Fusionar upstream/main
         if: steps.changes.outputs.changed == 'true'
+        id: merge
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git merge --no-edit upstream/main
+
+          sync_sha=$(git rev-parse HEAD)
+          echo "sync_sha=$sync_sha" >> "$GITHUB_OUTPUT"
+
           git push origin HEAD:main
 
       - name: Instalar Rust
         if: steps.changes.outputs.changed == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Restaurar caché de Rust
         if: steps.changes.outputs.changed == 'true'
@@ -88,7 +93,7 @@ jobs:
           )
 
           if [ -z "$package" ]; then
-            echo "No se encontró el paquete binario de solidcraft-cli." >&2
+            echo "No se encontró el paquete binario solidcraft o solidcraft-cli." >&2
             exit 1
           fi
 
@@ -111,30 +116,5 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 |
           jq -r --arg package "$CLI_PACKAGE" '
             .packages[]
-            | select(.name == $package)
-            | .targets[]
-            | select(.kind | index("bin"))
-            | .name
-          ' |
-          sort -u |
-          while IFS= read -r binary; do
-            source="target/release/$binary"
-            if [ -f "$source" ]; then
-              cp "$source" "dist/$binary"
-              chmod +x "dist/$binary"
-            fi
-          done
-
-          if [ -z "$(find dist -type f -maxdepth 1 -print -quit)" ]; then
-            echo "No se encontró el binario compilado." >&2
-            exit 1
-          fi
-
-      - name: Subir CLI como artefacto
-        if: steps.changes.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: solidcraft-cli-linux-x86_64-${{ steps.changes.outputs.upstream_sha }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 30
+            | select(.*
+
